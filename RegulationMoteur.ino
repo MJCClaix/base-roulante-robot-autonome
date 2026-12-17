@@ -1,106 +1,159 @@
-// programme sur Arduino Uno R4 WIFI
-// pas de telecommande
-// pas de servo
-//6 octets transmis
-//2 pour avance  de -255 à 255
-//2 pour translation de -255 à 255
-//2 pour rotation  de -255 à 255
-//#include <PinChangeInterrupt.h>
-//#include <ServoInput.h>
+// =============================================================================
+// Régulation des moteurs de la base roulante holonome (3 roues)
+// Carte : Arduino UNO R4 WiFi + shield L298P KeyStudio
+//
+// Rôle : recevoir des consignes (x, y, rotation) par TCP/WiFi, les convertir en
+// consignes de vitesse pour les 3 roues, puis réguler chaque moteur par PID.
+//
+// Roues : A = roue droite, C = roue gauche, D = roue arrière.
+//
+// Câblage (détails dans "Brochage plateforme holonome.xlsx") :
+//   - moteurs sur les canaux MA, MC et MD du shield
+//   - fils rouges et blancs sur connecteurs 2 points blancs (moteur),
+//     rouges et noirs côté connecteurs
+//   - fils jaunes : codeurs (broches 2, 12 et A1)
+//   - fils noirs : GND ; fils bleus : 5V
+// =============================================================================
+
+// Protocole reçu (voir process_rx()) : trame binaire de 12 octets
+//   AA 55 | 52 (destinataire) | seq | x (int16) | y (int16) | rotation (int16) | CRC-16
+//   x, y, rotation dans [-255, 255], int16 en big-endian, CRC sur les octets 2 à 9.
+// Chaque trame valide est acquittée par : AA 55 seq CRC(seq) (5 octets).
+
+// =============================================================================
+// BIBLIOTHEQUES
+// =============================================================================
 #include "PilotageMoteur.h"
 #include <WiFiS3.h>
 #include <Wire.h>
+
+// Bibliothèques non utilisées (à supprimer si confirmé) :
+//#include <PinChangeInterrupt.h>
+//#include <ServoInput.h>
 //#include <Servo.h>
-// branchements moteurs sur carte
-// 3 canaux utilisés MA, MC et MD
-// fils rouges et blancs sur connecteurs 2 points blanc  (moteur)rouges et noirs coté connecteurs
-// fils jaunes 2 12 et A1 ,   CODEURS
-// 3 fils noir a GND
-// 3 fils bleus à 5V
 
-bool flag = false;
-bool debug = true;
 
-// --------------------------------------- Brochage de l'Arduino -----------------------------------------------------
-/// sur un mega les pines A0 A5 n'acceptent pas les interruptions
-#define PIN_CODEUR_MOTEUR_A       12 // 
-#define PIN_CODEUR_MOTEUR_C       2 //
-#define PIN_CODEUR_MOTEUR_D       A1 //
+// =============================================================================
+// CONSTANTES
+// =============================================================================
 
-// Brochage des commandes de moteurs imposé par le shield L298P KeyStudio
-#define PIN_VITESSE_MOTEUR_A  6
-#define PIN_SENS_MOTEUR_A    3
-#define PIN_VITESSE_MOTEUR_C 10
-#define PIN_SENS_MOTEUR_C     7
-#define PIN_VITESSE_MOTEUR_D  9
-#define PIN_SENS_MOTEUR_D     8
-#define PIN_CLE     15
-#define PIN_COULEUR     20
+// --- Brochage de l'Arduino ---------------------------------------------------
+// Remarque : sur un Mega, les broches A0 à A5 n'acceptent pas les interruptions.
+#define PIN_CODEUR_MOTEUR_A       12  // Codeur moteur A (interruption)
+#define PIN_CODEUR_MOTEUR_C       2   // Codeur moteur C (interruption)
+#define PIN_CODEUR_MOTEUR_D       A1  // Codeur moteur D (interruption)
 
-// -------------------------------------- Gestion de la télécommande -------------------------------------------------
-#define PULSE_MINIMUM             1153  // Durée minimum des pulses du récepteur de télécommande (µs)
-#define PULSE_MAXIMUM             1847  // Durée maximum des pulses du récepteur de télécommande (µs)
-#define ZONE_MORTE_TELECOMMANDE   0.05   // Ratio de la pleine échelle en dessous duquel on ne bouge pas
-#define COEFF_ROTATION            1.0
-// -------------------------------------- Gestion des moteurs --------------------------------------------------------
-#define VITESSE_MAX_MOTEURS           115.0
-#define CONSIGNE_MAX                  255  // Valeur de consigne maximum fournie par la télécommande
-// Coefficients appliqués aux consignes de la télécommande pour ajuster la sensibilité
-#define COEFFICIENT_REDUCTION_AV_AR   1.0 // trouvé à 1.0  FBD le 11/6
-#define COEFFICIENT_REDUCTION_DR_GA   1.0   // trouvé à 1.0  FBD le 11/6
-#define COEFFICIENT_REDUCTION_ROT     0.01   // trouvé à 0.01  FBD le 11/6
+// Brochage des commandes moteurs imposé par le shield L298P KeyStudio
+#define PIN_VITESSE_MOTEUR_A      6   // PWM de vitesse, moteur A
+#define PIN_SENS_MOTEUR_A         3   // Sens de rotation, moteur A
+#define PIN_VITESSE_MOTEUR_C      10  // PWM de vitesse, moteur C
+#define PIN_SENS_MOTEUR_C         7   // Sens de rotation, moteur C
+#define PIN_VITESSE_MOTEUR_D      9   // PWM de vitesse, moteur D
+#define PIN_SENS_MOTEUR_D         8   // Sens de rotation, moteur D
 
-PilotageMoteur<PIN_CODEUR_MOTEUR_A> moteur_A(PIN_VITESSE_MOTEUR_A, PIN_SENS_MOTEUR_A, 5, 20, 0);
-PilotageMoteur<PIN_CODEUR_MOTEUR_C> moteur_C(PIN_VITESSE_MOTEUR_C, PIN_SENS_MOTEUR_C, 5, 20, 0);
-PilotageMoteur<PIN_CODEUR_MOTEUR_D> moteur_D(PIN_VITESSE_MOTEUR_D, PIN_SENS_MOTEUR_D, 5, 20, 0);
+// Entrées configurées en INPUT_PULLUP dans setup(), mais non lues ensuite
+#define PIN_CLE                   15
+#define PIN_COULEUR               20
 
-int16_t consigne_x         = 0.0;
-int16_t consigne_y         = 0.0;
-int16_t consigne_rotation  = 0.0;
-float consigne_moteur_droit, consigne_moteur_gauche, consigne_moteur_arriere;
-int buttonState;
-bool  couleur;
-long start_time;
+// --- Télécommande (non utilisée) ---------------------------------------------
+#define PULSE_MINIMUM             1153  // Durée minimum des pulses du récepteur (µs)
+#define PULSE_MAXIMUM             1847  // Durée maximum des pulses du récepteur (µs)
+#define ZONE_MORTE_TELECOMMANDE   0.05  // Ratio de la pleine échelle sous lequel on ne bouge pas
+#define COEFF_ROTATION            1.0   // Non utilisé (la rotation utilise COEFFICIENT_REDUCTION_ROT)
 
-// ─── Configuration WiFi ─────────────────────────────────────
+// --- Moteurs et cinématique --------------------------------------------------
+#define VITESSE_MAX_MOTEURS       115.0 // Vitesse maximum d'un moteur (unités de consigne moteur)
+#define CONSIGNE_MAX              255   // Valeur maximum des consignes reçues du PC
 
-#define STASSID "NETGEAR00"
-#define STAPSK  "manicteapot411"
+// Coefficients de sensibilité. Seul COEFFICIENT_REDUCTION_ROT est utilisé ;
+// les deux autres ne sont pas utilisés (réglages FBD du 11/6).
+#define COEFFICIENT_REDUCTION_AV_AR   1.0   // Non utilisé (trouvé à 1.0)
+#define COEFFICIENT_REDUCTION_DR_GA   1.0   // Non utilisé (trouvé à 1.0)
+#define COEFFICIENT_REDUCTION_ROT     0.01  // Sensibilité de la rotation (trouvé à 0.01)
 
+// Géométrie de la plateforme
+#define RAYON_ROUES               32.5  // Rayon des roues
+#define RAYON_PLATEFORME          120.0 // Distance des roues au centre (supposée identique pour les 3 roues)
+
+// --- Configuration WiFi ------------------------------------------------------
+#define STASSID                   "NETGEAR00"
+#define STAPSK                    "manicteapot411"
+
+// Adresse IP fixe du robot sur le réseau
 IPAddress ip(192, 168, 1, 3);
 IPAddress gateway(192, 168, 1, 1);
 IPAddress subnet(255, 255, 255, 0);
 IPAddress dns(192, 168, 1, 1);
 
+// Port du serveur TCP (80 : port HTTP standard)
 const uint16_t TCP_PORT = 80;
 
-WiFiServer server(TCP_PORT);
-
-// ─── Configuration I2C ──────────────────────────────────────
-
+// --- Configuration I2C (non utilisée) ----------------------------------------
 const uint8_t I2C_ADDRESS = 27;
 
-// ─── Protocole TCP ──────────────────────────────────────────
-
+// --- Protocole TCP -----------------------------------------------------------
+// Octets de synchronisation qui débutent chaque trame (reçue et ACK)
 const uint8_t SYNC_1 = 0xAA;
 const uint8_t SYNC_2 = 0x55;
 
 // Destinataire : seuls les messages portant cet octet sont destinés au robot
 const uint8_t DEVICE_ID = 0x52;
 
-// Taille d'un message reçu : synchro (2), destinataire, séquence, charge utile (6), CRC (2)
-#define FRAME_SIZE 12
+// Taille d'un message : synchro (2), destinataire, séquence, charge utile (6), CRC (2)
+#define FRAME_SIZE                12
 
-// ─── Variables de position ──────────────────────────────────
 
-bool new_data = false;
+// =============================================================================
+// OBJETS
+// =============================================================================
 
-// Buffer de réception TCP
-uint8_t rx[FRAME_SIZE];
-uint8_t rx_len = 0;
+// Un contrôleur par roue, avec ses broches de codeur (template), de vitesse et de sens.
+// Gains PID de départ : kp = 5, ki = 20, kd = 0
+PilotageMoteur<PIN_CODEUR_MOTEUR_A> moteur_A(PIN_VITESSE_MOTEUR_A, PIN_SENS_MOTEUR_A, 5, 20, 0);
+PilotageMoteur<PIN_CODEUR_MOTEUR_C> moteur_C(PIN_VITESSE_MOTEUR_C, PIN_SENS_MOTEUR_C, 5, 20, 0);
+PilotageMoteur<PIN_CODEUR_MOTEUR_D> moteur_D(PIN_VITESSE_MOTEUR_D, PIN_SENS_MOTEUR_D, 5, 20, 0);
 
-// ─── CRC-16/CCITT-FALSE ─────────────────────────────────────
+// Serveur TCP qui reçoit les trames du PC de pilotage
+WiFiServer server(TCP_PORT);
 
+
+// =============================================================================
+// VARIABLES GLOBALES
+// =============================================================================
+
+// --- Consignes ---------------------------------------------------------------
+// Consignes de déplacement reçues du PC (x, y, rotation)
+int16_t consigne_x         = 0.0;
+int16_t consigne_y         = 0.0;
+int16_t consigne_rotation  = 0.0;
+
+// Consignes de vitesse calculées pour chaque roue (remplies par calcule_consignes_moteurs())
+float consigne_moteur_droit;
+float consigne_moteur_gauche;
+float consigne_moteur_arriere;
+
+// --- État du programme -------------------------------------------------------
+bool flag     = false;  // Non utilisée
+bool debug    = true;   // Affichage de debug dans loop() (peut ralentir la boucle)
+bool new_data = false;  // Vrai après la réception d'un déplacement valide (remis à faux dans loop())
+
+// --- Variables inutilisées (à supprimer si confirmé) -------------------------
+int  buttonState;
+bool couleur;
+long start_time;
+
+// --- Réception TCP -----------------------------------------------------------
+uint8_t rx[FRAME_SIZE];  // Tampon de réception des octets TCP
+uint8_t rx_len = 0;      // Nombre d'octets présents dans rx
+
+
+// =============================================================================
+// FONCTIONS
+// =============================================================================
+
+// --- Utilitaires -------------------------------------------------------------
+
+// CRC-16/CCITT-FALSE (polynôme 0x1021, valeur initiale 0xFFFF)
 uint16_t crc16(const uint8_t *data, uint8_t len) {
 
   uint16_t crc = 0xFFFF;
@@ -122,8 +175,7 @@ uint16_t crc16(const uint8_t *data, uint8_t len) {
   return crc;
 }
 
-// ─── Décodage entier signé 16 bits big-endian ───────────────
-
+// Décodage d'un entier signé 16 bits big-endian (octet de poids fort en premier)
 int16_t decode_int16(const uint8_t *buf) {
 
   uint16_t value = ((uint16_t)buf[0] << 8) | buf[1];
@@ -131,8 +183,7 @@ int16_t decode_int16(const uint8_t *buf) {
   return (int16_t)value;
 }
 
-// ─── Conversion int32 vers int16 avec saturation ────────────
-
+// Conversion int32 vers int16 avec saturation. Non utilisée pour l'instant.
 int16_t to_int16(int32_t value) {
 
   if (value > 32767) return 32767;
@@ -141,8 +192,10 @@ int16_t to_int16(int32_t value) {
   return (int16_t)value;
 }
 
-// ─── Envoi de l'ACK au PC ───────────────────────────────────
 
+// --- Protocole TCP -----------------------------------------------------------
+
+// Envoi de l'ACK au PC : AA 55 seq CRC(seq).
 // Charge utile : seulement la séquence du message acquitté.
 void send_ack(WiFiClient &client, uint8_t seq) {
 
@@ -154,16 +207,15 @@ void send_ack(WiFiClient &client, uint8_t seq) {
   client.write(frame, sizeof(frame));
 }
 
-// ─── Retrait d'octets du début du tampon ────────────────────
-
+// Retrait de count octets au début du tampon rx (décalage du reste vers le début)
 void consume_rx(uint8_t count) {
 
   memmove(rx, rx + count, rx_len - count);
   rx_len -= count;
 }
 
-// ─── Traitement d'un déplacement valide ─────────────────────
-
+// Traitement d'un déplacement valide : mise à jour des consignes x, y, rotation et affichage
+// payload pointe sur la charge utile de la trame (6 octets : x, y, rotation)
 void handle_move(const uint8_t *payload) {
 
   // Extraction des trois entiers 16 bits
@@ -173,7 +225,7 @@ void handle_move(const uint8_t *payload) {
 
   new_data = true;
 
-  // Affichage des commandes
+  // Affichage des commandes reçues
   Serial.println("------------------------------");
 
   Serial.print("[CMD] X = ");
@@ -186,30 +238,32 @@ void handle_move(const uint8_t *payload) {
   Serial.println(consigne_rotation);
 }
 
-// ─── Extraction des messages complets ───────────────────────
-
+// Extraction et traitement des trames complètes présentes dans rx.
 // Un octet invalide fait avancer le tampon d'un octet : la synchro AA 55 est recherchée
 // à nouveau, ce qui permet de se réaligner après une trame corrompue ou étrangère.
 void process_rx(WiFiClient &client) {
 
   while (rx_len >= 2) {
 
+    // Pas de synchro en tête : on décale d'un octet et on recommence
     if (rx[0] != SYNC_1 || rx[1] != SYNC_2) {
       consume_rx(1);
       continue;
     }
 
-    // Message incomplet : attendre la suite
+    // Trame incomplete : on attend la suite (la trame reste dans rx)
     if (rx_len < FRAME_SIZE) return;
 
-    // Le CRC porte sur le destinataire, la séquence et la charge utile
+    // CRC reçu, en fin de trame (octets 10 et 11)
     uint16_t received_crc = ((uint16_t)rx[10] << 8) | rx[11];
 
+    // Destinataire incorrect ou CRC invalide : on décale d'un octet et on se réaligne
     if (rx[2] != DEVICE_ID || crc16(&rx[2], 8) != received_crc) {
       consume_rx(1);
       continue;
     }
 
+    // Trame valide : on applique la commande, puis on acquitte (rx[3] = séquence)
     handle_move(&rx[4]);
     send_ack(client, rx[3]);
 
@@ -217,7 +271,13 @@ void process_rx(WiFiClient &client) {
   }
 }
 
+
+// --- WiFi --------------------------------------------------------------------
+
+// Connexion WiFi (IP fixe), affichage des informations réseau, démarrage du serveur TCP.
+// Bloquant : tente la connexion toutes les 2 s tant qu'elle échoue.
 void init_wifi() {
+
   // Configuration IP fixe
   WiFi.config(ip, dns, gateway, subnet);
 
@@ -237,7 +297,7 @@ void init_wifi() {
   Serial.print("[WiFi] Adresse IP : ");
   Serial.println(WiFi.localIP());
 
-  // Affichage MAC
+  // Affichage MAC (chaque octet sur deux chiffres hexadécimaux)
   byte mac[6];
 
   WiFi.macAddress(mac);
@@ -255,7 +315,7 @@ void init_wifi() {
 
   Serial.println();
 
-  // Démarrage serveur TCP
+  // Démarrage du serveur TCP
   server.begin();
 
   Serial.print("[TCP] Serveur demarre sur port ");
@@ -264,15 +324,71 @@ void init_wifi() {
   Serial.println("[TCP] En attente du client de pilotage...");
 }
 
-// ---------------------------------------------- SETUP --------------------------------------------------------------
+
+// --- Cinématique -------------------------------------------------------------
+
+// Calcul des consignes de vitesse des 3 roues holonomes à partir de (x, y, rotation).
+// Les paramètres sont des copies locales : les globales consigne_x, y, rotation ne sont pas modifiées.
+// Résultats écrits dans les références consigne_moteur_droit, _gauche, _arriere.
+void calcule_consignes_moteurs(
+  float consigne_x, float consigne_y, float consigne_rotation,
+  float &consigne_moteur_droit, float &consigne_moteur_gauche, float &consigne_moteur_arriere )
+{
+  // Les formules permettant de passer des consignes (x, y, rotation) en vitesse moteur sont assez simples,
+  // mais pour optimiser le calcul, on le découpe en plusieurs étapes de manière à ne pas refaire plusieurs fois le
+  // même calcul.
+
+  // Mise à l'échelle des consignes reçues vers les unités de vitesse moteur.
+  // 0.866 ≈ √3/2 (constante géométrique des roues à 120°).
+  consigne_x *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
+  consigne_y *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
+  consigne_rotation *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
+
+  // Termes intermédiaires :
+  //   terme_rotation : contribution de la rotation (bras RAYON_PLATEFORME) à chaque roue
+  //   terme_x        : contribution de la translation latérale (x)
+  //   terme_y1       : contribution de la translation avant/arrière (y) pour les roues droite et gauche
+  //   terme_y2       : contribution de y pour la roue arrière (double de terme_y1)
+  float terme_rotation = COEFFICIENT_REDUCTION_ROT * RAYON_PLATEFORME * consigne_rotation / RAYON_ROUES;
+  float terme_x   = 0.866 * consigne_x / RAYON_ROUES;
+  float terme_y1  = consigne_y * 0.5 / RAYON_ROUES;
+  float terme_y2  = terme_y1 * 2;
+
+  consigne_moteur_droit   = terme_rotation - terme_x + terme_y1;
+  consigne_moteur_gauche  = terme_rotation + terme_x + terme_y1;
+  consigne_moteur_arriere = terme_rotation - terme_y2;
+
+  // Si la consigne d'un moteur dépasse sa vitesse maximum, on réduit les consignes de tous les moteurs
+  // de manière à garantir la direction demandée.
+  float consigne_moteurs_max = max(max(fabs(consigne_moteur_droit), fabs(consigne_moteur_gauche)), fabs(consigne_moteur_arriere));
+
+  if (consigne_moteurs_max > VITESSE_MAX_MOTEURS) {
+
+    float correction = VITESSE_MAX_MOTEURS / consigne_moteurs_max;
+
+    consigne_moteur_droit   *= correction;
+    consigne_moteur_gauche  *= correction;
+    consigne_moteur_arriere *= correction;
+  }
+}
+
+
+// =============================================================================
+// SETUP
+// =============================================================================
+
+// Initialisation : port série, broches, WiFi, interruptions des codeurs et sens des moteurs
 void setup() {
+
+  // Liaison série de debug (115200 bauds)
   Serial.begin(115200);
   delay(200);
   Serial.print("Programme régulation moteurs version du 28/11/2026 ");
 
-  pinMode(PIN_CLE,        INPUT_PULLUP);
-  pinMode(PIN_COULEUR,        INPUT_PULLUP);
-  pinMode(PIN_CODEUR_MOTEUR_A,        INPUT_PULLUP);  //INPUT_PULLUP ???
+  // --- Configuration des broches ---
+  pinMode(PIN_CLE,                    INPUT_PULLUP);
+  pinMode(PIN_COULEUR,                INPUT_PULLUP);
+  pinMode(PIN_CODEUR_MOTEUR_A,        INPUT_PULLUP);  // INPUT_PULLUP ??? (à vérifier)
   pinMode(PIN_VITESSE_MOTEUR_A,       OUTPUT);
   pinMode(PIN_SENS_MOTEUR_A,          OUTPUT);
   pinMode(PIN_CODEUR_MOTEUR_C,        INPUT_PULLUP);
@@ -282,62 +398,40 @@ void setup() {
   pinMode(PIN_VITESSE_MOTEUR_D,       OUTPUT);
   pinMode(PIN_SENS_MOTEUR_D,          OUTPUT);
 
+  // Moteurs à l'arrêt au démarrage
   analogWrite(PIN_VITESSE_MOTEUR_A, 0);
   analogWrite(PIN_VITESSE_MOTEUR_C, 0);
   analogWrite(PIN_VITESSE_MOTEUR_D, 0);
 
+  // --- WiFi et serveur TCP ---
   init_wifi();
 
-  // Installation des interruptions codeurs : apres les pinMode()
+  // --- Régulation des moteurs ---
+  // Installation des interruptions codeurs : APRES les pinMode() ci-dessus
   moteur_A.begin();
   moteur_C.begin();
   moteur_D.begin();
 
+  // Debug moteur désactivé
   moteur_A.set_DebugMode(false);
-  //moteur_A.set_InverseSensMoteur(true);
+  //moteur_A.set_InverseSensMoteur(true);  // Sens non inversé pour le moteur A
 
   moteur_C.set_DebugMode(false);
-  moteur_C.set_InverseSensMoteur(true);
+  moteur_C.set_InverseSensMoteur(true);  // Sens inversé pour le moteur C
 
   moteur_D.set_DebugMode(false);
-  moteur_D.set_InverseSensMoteur(true);
+  moteur_D.set_InverseSensMoteur(true);  // Sens inversé pour le moteur D
 }
 
-// ----------------------------- Calcul des consignes pour 3 roues holonomes -----------------------------------------
-#define RAYON_ROUES       32.5
-#define RAYON_PLATEFORME  120.0  // Distance des roues au centre de la plateforme (supposé le même pour les 3 roues)
-//**************************************************************************
-void calcule_consignes_moteurs(
-  float consigne_x, float consigne_y, float consigne_rotation,
-  float &consigne_moteur_droit, float &consigne_moteur_gauche, float &consigne_moteur_arriere )
-{
-  // Les formules permettant de passer des consignes (x, y, rotation) en vitesse moteur sont assez simples,
-  // mais pour optimiser le calcul, on le découpe en plusieurs étapes de manière à ne pas refaire plusieurs fois le
-  // même calcul.
-  consigne_x *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
-  consigne_y *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
-  consigne_rotation *= RAYON_ROUES * VITESSE_MAX_MOTEURS / (0.866 * CONSIGNE_MAX);
-  float terme_rotation = COEFFICIENT_REDUCTION_ROT * RAYON_PLATEFORME * consigne_rotation / RAYON_ROUES;
-  float terme_x   = 0.866 * consigne_x / RAYON_ROUES;
-  float terme_y1  = consigne_y * 0.5 / RAYON_ROUES;
-  float terme_y2  = terme_y1 * 2;
-  consigne_moteur_droit   = terme_rotation - terme_x + terme_y1;
-  consigne_moteur_gauche  = terme_rotation + terme_x + terme_y1;
-  consigne_moteur_arriere = terme_rotation - terme_y2;
 
-  // Si la consigne d'un moteur dépasse sa vitesse maximum, on réduit les consignes de tous les moteurs
-  // de manière à garantir la direction demandée.
-  float consigne_moteurs_max = max(max(fabs(consigne_moteur_droit), fabs(consigne_moteur_gauche)), fabs(consigne_moteur_arriere));
-  if (consigne_moteurs_max > VITESSE_MAX_MOTEURS) {
-    float correction = VITESSE_MAX_MOTEURS / consigne_moteurs_max;
-    consigne_moteur_droit   *= correction;
-    consigne_moteur_gauche  *= correction;
-    consigne_moteur_arriere *= correction;
-  }
-}
-// -------------------------------------------------------------------------------------------------------------------
+// =============================================================================
+// LOOP
+// =============================================================================
+
+// Boucle principale : maintien du WiFi, réception TCP, calcul des consignes et régulation
 void loop() {
-  // Vérification connexion WiFi
+
+  // --- Vérification de la connexion WiFi ---
   if (WiFi.status() != WL_CONNECTED) {
 
     Serial.println("[WiFi] Connexion perdue");
@@ -350,6 +444,7 @@ void loop() {
     Serial.println("[WiFi] Reconnecte !");
   }
 
+  // --- Réception TCP ---
   // Recherche d'un client TCP
   WiFiClient client = server.available();
 
@@ -357,11 +452,14 @@ void loop() {
 
     Serial.println("[TCP] Client connecte");
 
+    // ATTENTION : rx_len est remis à zéro à chaque itération, ce qui fait perdre une trame
+    // partiellement reçue à l'itération précédente (à corriger, voir le compte rendu).
     rx_len = 0;
 
+    // Horodatage de la dernière réception. Écrit mais jamais lu (pas de timeout pour l'instant).
     unsigned long last_data = millis();
 
-    // Lecture des octets disponibles
+    // Lecture des octets disponibles (au plus FRAME_SIZE par itération)
     while (client.available() && rx_len < FRAME_SIZE) {
 
       int c = client.read();
@@ -374,7 +472,7 @@ void loop() {
       }
     }
 
-    // Traitement des messages complets reçus
+    // Traitement des trames complètes reçues
     process_rx(client);
 
     // Petite pause pour éviter de monopoliser le processeur
@@ -382,7 +480,7 @@ void loop() {
 
   }
 
-  // Traitement éventuel des nouvelles données
+  // Traitement éventuel des nouvelles données (espace réservé, rien à faire pour l'instant)
   if (new_data) {
 
     new_data = false;
@@ -390,26 +488,32 @@ void loop() {
     // Traitements supplémentaires ici
   }
 
+  // --- Régulation ---
+  // Consignes (x, y, rotation) -> consignes de vitesse par roue
   calcule_consignes_moteurs(
     consigne_x, consigne_y, consigne_rotation,
     consigne_moteur_droit, consigne_moteur_gauche, consigne_moteur_arriere
   );
 
+  // Envoi des consignes aux trois moteurs
   moteur_A.set_ConsigneVitesse(consigne_moteur_droit);
   moteur_C.set_ConsigneVitesse(consigne_moteur_gauche);
   moteur_D.set_ConsigneVitesse(consigne_moteur_arriere);
 
-  /*Serial.print("consignes : ");
-    Serial.print(consigne_moteur_droit);  Serial.print(" ");
-    Serial.print(consigne_moteur_gauche);Serial.print(" ");
-    Serial.print(consigne_moteur_arriere);Serial.println(" ");*/
+  // Debug des consignes par roue (version compacte désactivée ci-dessous)
+  //Serial.print("consignes : ");
+  //Serial.print(consigne_moteur_droit);  Serial.print(" ");
+  //Serial.print(consigne_moteur_gauche); Serial.print(" ");
+  //Serial.print(consigne_moteur_arriere); Serial.println(" ");
+
   if (debug) {
     Serial.print(" consigne_moteur_droit :"); Serial.print(consigne_moteur_droit);
     Serial.print(" consigne_moteur_gauche :"); Serial.print(consigne_moteur_gauche);
     Serial.print(" consigne_moteur_arriere :"); Serial.println(consigne_moteur_arriere);
-    Serial.print(" compte :"); Serial.print(compte);
+    Serial.print(" compte :"); Serial.print(compte);  // Nombre total d'impulsions codeur (défini dans PilotageMoteur.h)
   }
 
+  // Exécution de la régulation PID et envoi de la commande aux moteurs
   moteur_A.execute();
   moteur_C.execute();
   moteur_D.execute();
