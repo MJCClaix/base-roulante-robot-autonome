@@ -1,7 +1,0 @@
-{
-    "board": "arduino:avr:uno",
-    "programmer": "avrispmkii",
-    "port": "COM31",
-    "sketch": "RegulationMoteur.ino",
-    "output": "./ArduinoOutput"
-}

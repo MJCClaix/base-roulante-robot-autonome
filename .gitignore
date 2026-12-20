@@ -1,3 +1,16 @@
 ArduinoOutput
 ArduinoOutput/libraries/PID/PID_v1.cpp.d
 ArduinoOutput/build.options.json
+
+# Sauvegardes et anciennes versions de RegulationMoteur.ino
+RegulationMoteur.ino.*
+old/
+
+# Logs de crash Java (IDE Arduino)
+hs_err_pid*.log
+
+# Configuration VSCode / extension Arduino (ancienne utilisation)
+.vscode/
+
+# Secrets WiFi, non utilisés par RegulationMoteur.ino
+arduino_secrets.h
