@@ -1,59 +1,38 @@
 # Inventaire des bugs
 
-Inventaire établi par lecture du code (`RegulationMoteur.ino` et `PilotageMoteur.h`).
-Rien n'a été testé sur le matériel ni compilé.
+Inventaire établi par lecture du code (`RegulationMoteur.ino` et `PilotageMoteur.h`), corrigé le
+27/12/2026. Les corrections compilent pour la carte UNO R4 WiFi et ont été essayées dans une simulation
+sur PC. **Rien n'a encore été testé sur le robot.**
 
-## Importants
+## Restent à traiter
 
-1. **Trames perdues entre deux itérations de `loop()`** (`RegulationMoteur.ino`, `rx_len = 0`).
-   Une trame coupée est perdue, et la resynchronisation ne survit pas à l'itération suivante.
+- **Mot de passe WiFi dans le dépôt (4).** `STAPSK` est toujours dans le code et dans l'historique git.
+  Si le dépôt est public, il faut changer le mot de passe et retirer le secret du code.
 
-2. **Pas de sécurité à la perte de connexion.** Sans client, `consigne_x/y/rotation` gardent leur
-   dernière valeur et les moteurs continuent. `last_data` est calculé mais jamais utilisé : il n'y a
-   aucun timeout.
+- **PC disparu sans fermer la connexion (2, en partie).** Si le PC plante ou perd le WiFi, le robot peut
+  ne pas voir la déconnexion et garder sa dernière consigne. Un arrêt après un délai sans trame réglerait
+  le problème, mais la console de pilotage n'envoie rien pendant la durée d'un mouvement : il faudrait
+  d'abord qu'elle répète ses trames.
 
-3. **Vitesse mesurée figée à l'arrêt** (`PilotageMoteur.h`, `get_VitesseRotation()`).
-   Le test de timeout est commenté, donc la vitesse garde sa dernière valeur quand le moteur cale.
-   Le PID peut alors intégrer l'erreur jusqu'à saturer la commande, et le moteur repart brutalement
-   quand les impulsions reprennent.
+- **Serveur TCP après une reconnexion WiFi (7).** Le serveur devrait rester à l'écoute pendant la coupure :
+  à vérifier sur le robot. Ne pas faire `server.end()` puis `server.begin()` à chaque reconnexion : le
+  firmware du module WiFi ne décompte pas les serveurs fermés et refuse `begin()` après 4 appels.
 
-4. **Mot de passe WiFi dans le dépôt.** `STAPSK` est dans l'historique git depuis le commit initial.
-   Si le dépôt est public, il faut changer le mot de passe et retirer le secret du code.
+## Corrigés
 
-## À vérifier
-
-5. **Conflit de broche possible.** `PIN_CLE` vaut 15 et `PIN_CODEUR_MOTEUR_D` vaut `A1`.
-   Sur UNO R4, `A1` correspond à D15 : à confirmer dans `Brochage plateforme holonome.xlsx`.
-   Sans effet aujourd'hui (les deux broches sont en `INPUT_PULLUP`), mais `PIN_CLE` n'est lue nulle part.
-
-6. **Interruption sur `A1`.** `attachInterrupt(digitalPinToInterrupt(A1), ...)` n'est pas garanti sur
-   R4 : si la broche n'accepte pas d'interruption, le codeur D ne compte rien.
-   À confirmer dans la documentation du core R4.
-
-7. **Serveur TCP non relancé après reconnexion WiFi.** `server.begin()` n'est appelé que dans
-   `init_wifi()`. Après une reconnexion dans `loop()`, le serveur n'est peut-être plus à l'écoute.
-
-8. **Client non fermé.** Quand `client.connected()` est faux, `client.stop()` n'est jamais appelé.
-
-## Mineurs
-
-9. **Debug série à chaque itération.** `debug = true` imprime dans `loop()` à chaque passage.
-   Les écritures série bloquantes ralentissent la boucle (déjà noté dans CLAUDE.md).
-
-10. **Consignes non bornées.** Les valeurs reçues ne sont pas contrôlées dans [-255, 255].
-    La saturation finale limite la vitesse, mais aucune erreur n'est signalée.
-
-11. **Division par zéro théorique** dans `get_VitesseRotation()` si `m_Duree_impulsion_codeur` vaut 0.
-    Très improbable.
-
-12. **`compte` défini dans un header** (`volatile int compte=0;`). Cela ne pose problème que si le
-    header n'est inclus qu'une seule fois.
-
-13. **Lecture non atomique** de `m_Duree_impulsion_codeur` (32 bits) entre `loop()` et l'interruption.
-    Sans effet sur ARM 32 bits, mais à noter si la carte change.
-
-## Code mort
-
-`flag`, `buttonState`, `couleur`, `start_time`, `to_int16`, `I2C_ADDRESS`, `last_data` (écrit seulement),
-les constantes de télécommande, `COEFFICIENT_REDUCTION_AV_AR` et `_DR_GA`, `COEFF_ROTATION`, et
-`vitesse_rotation_moteur` / `TIMEOUT_CODEUR_MOTEURS` dans `PilotageMoteur.h`.
+- **1. Trames perdues.** `rx` est conservé d'une itération à l'autre, ainsi que le client TCP :
+  `server.available()` ne renvoie un client que s'il a des données en attente, ce qui faisait aussi perdre
+  la deuxième de deux trames reçues ensemble.
+- **2. Perte de connexion.** Les moteurs s'arrêtent si le client se déconnecte ou si le WiFi est perdu.
+- **3. Vitesse figée à l'arrêt.** La vitesse mesurée baisse avec le temps écoulé depuis la dernière mesure.
+  L'ancien timeout de 10 ms aurait mis à 0 toute vitesse inférieure à 36 tr/s environ. Quand la consigne
+  est nulle, la commande est coupée et le terme intégral du PID est remis à zéro.
+- **5. Conflit de broche.** `PIN_CLE` est supprimée.
+- **6. Interruption sur `A1`.** Vérifié dans le core R4 1.6.0 : `A1`, 2 et 12 acceptent les interruptions
+  sur la UNO R4 WiFi. `A0` ne les accepte pas.
+- **8. Client non fermé.** `client.stop()` est appelé à la déconnexion.
+- **9. Debug série.** L'affichage est limité à une fois toutes les 200 ms (`PERIODE_DEBUG`).
+- **10. Consignes non bornées.** Elles sont limitées à [-255, 255], avec un message sur le port série.
+- **11. Division par zéro**, **12. `compte` dans le header** (`inline`), **13. Lecture non atomique**.
+- **Code mort** supprimé. Le moteur D, vestige du robot mecanum, s'appelle maintenant moteur B (roue
+  arrière) ; ses broches n'ont pas changé.

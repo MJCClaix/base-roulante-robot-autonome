@@ -5,10 +5,10 @@
 // Rôle : recevoir des consignes (x, y, rotation) par TCP/WiFi, les convertir en
 // consignes de vitesse pour les 3 roues, puis réguler chaque moteur par PID.
 //
-// Roues : A = roue droite, C = roue gauche, D = roue arrière.
+// Roues : A = roue droite, B = roue arrière, C = roue gauche.
 //
 // Câblage (détails dans "Brochage plateforme holonome.xlsx") :
-//   - moteurs sur les canaux MA, MC et MD du shield
+//   - moteurs A, B et C sur les canaux MA, MD et MC du shield
 //   - fils rouges et blancs sur connecteurs 2 points blancs (moteur),
 //     rouges et noirs côté connecteurs
 //   - fils jaunes : codeurs (broches 2, 12 et A1)
@@ -25,12 +25,6 @@
 // =============================================================================
 #include "PilotageMoteur.h"
 #include <WiFiS3.h>
-#include <Wire.h>
-
-// Bibliothèques non utilisées (à supprimer si confirmé) :
-//#include <PinChangeInterrupt.h>
-//#include <ServoInput.h>
-//#include <Servo.h>
 
 
 // =============================================================================
@@ -41,35 +35,22 @@
 // Remarque : sur un Mega, les broches A0 à A5 n'acceptent pas les interruptions.
 #define PIN_CODEUR_MOTEUR_A       12  // Codeur moteur A (interruption)
 #define PIN_CODEUR_MOTEUR_C       2   // Codeur moteur C (interruption)
-#define PIN_CODEUR_MOTEUR_D       A1  // Codeur moteur D (interruption)
+#define PIN_CODEUR_MOTEUR_B       A1  // Codeur moteur B (interruption)
 
 // Brochage des commandes moteurs imposé par le shield L298P KeyStudio
 #define PIN_VITESSE_MOTEUR_A      6   // PWM de vitesse, moteur A
 #define PIN_SENS_MOTEUR_A         3   // Sens de rotation, moteur A
 #define PIN_VITESSE_MOTEUR_C      10  // PWM de vitesse, moteur C
 #define PIN_SENS_MOTEUR_C         7   // Sens de rotation, moteur C
-#define PIN_VITESSE_MOTEUR_D      9   // PWM de vitesse, moteur D
-#define PIN_SENS_MOTEUR_D         8   // Sens de rotation, moteur D
-
-// Entrées configurées en INPUT_PULLUP dans setup(), mais non lues ensuite
-#define PIN_CLE                   15
-#define PIN_COULEUR               20
-
-// --- Télécommande (non utilisée) ---------------------------------------------
-#define PULSE_MINIMUM             1153  // Durée minimum des pulses du récepteur (µs)
-#define PULSE_MAXIMUM             1847  // Durée maximum des pulses du récepteur (µs)
-#define ZONE_MORTE_TELECOMMANDE   0.05  // Ratio de la pleine échelle sous lequel on ne bouge pas
-#define COEFF_ROTATION            1.0   // Non utilisé (la rotation utilise COEFFICIENT_REDUCTION_ROT)
+#define PIN_VITESSE_MOTEUR_B      9   // PWM de vitesse, moteur B (canal MD du shield)
+#define PIN_SENS_MOTEUR_B         8   // Sens de rotation, moteur B (canal MD du shield)
 
 // --- Moteurs et cinématique --------------------------------------------------
 #define VITESSE_MAX_MOTEURS       115.0 // Vitesse maximum d'un moteur (unités de consigne moteur)
 #define CONSIGNE_MAX              255   // Valeur maximum des consignes reçues du PC
 
-// Coefficients de sensibilité. Seul COEFFICIENT_REDUCTION_ROT est utilisé ;
-// les deux autres ne sont pas utilisés (réglages FBD du 11/6).
-#define COEFFICIENT_REDUCTION_AV_AR   1.0   // Non utilisé (trouvé à 1.0)
-#define COEFFICIENT_REDUCTION_DR_GA   1.0   // Non utilisé (trouvé à 1.0)
-#define COEFFICIENT_REDUCTION_ROT     0.01  // Sensibilité de la rotation (trouvé à 0.01)
+// Coefficient de sensibilité (réglage FBD du 11/6)
+#define COEFFICIENT_REDUCTION_ROT 0.01  // Sensibilité de la rotation (trouvé à 0.01)
 
 // Géométrie de la plateforme
 #define RAYON_ROUES               32.5  // Rayon des roues
@@ -88,9 +69,6 @@ IPAddress dns(192, 168, 1, 1);
 // Port du serveur TCP (80 : port HTTP standard)
 const uint16_t TCP_PORT = 80;
 
-// --- Configuration I2C (non utilisée) ----------------------------------------
-const uint8_t I2C_ADDRESS = 27;
-
 // --- Protocole TCP -----------------------------------------------------------
 // Octets de synchronisation qui débutent chaque trame (reçue et ACK)
 const uint8_t SYNC_1 = 0xAA;
@@ -98,6 +76,13 @@ const uint8_t SYNC_2 = 0x55;
 
 // Destinataire : seuls les messages portant cet octet sont destinés au robot
 const uint8_t DEVICE_ID = 0x52;
+
+// Période de vérification du WiFi et du client TCP (ms). Chaque vérification interroge le module WiFi,
+// ce qui est trop lent pour être fait à chaque itération de loop().
+const unsigned long PERIODE_VERIF_CONNEXION = 100;
+
+// Période d'affichage du debug (ms) : les écritures série bloquent la boucle de régulation
+const unsigned long PERIODE_DEBUG = 200;
 
 // Taille d'un message : synchro (2), destinataire, séquence, charge utile (6), CRC (2)
 #define FRAME_SIZE                12
@@ -111,10 +96,14 @@ const uint8_t DEVICE_ID = 0x52;
 // Gains PID de départ : kp = 5, ki = 20, kd = 0
 PilotageMoteur<PIN_CODEUR_MOTEUR_A> moteur_A(PIN_VITESSE_MOTEUR_A, PIN_SENS_MOTEUR_A, 5, 20, 0);
 PilotageMoteur<PIN_CODEUR_MOTEUR_C> moteur_C(PIN_VITESSE_MOTEUR_C, PIN_SENS_MOTEUR_C, 5, 20, 0);
-PilotageMoteur<PIN_CODEUR_MOTEUR_D> moteur_D(PIN_VITESSE_MOTEUR_D, PIN_SENS_MOTEUR_D, 5, 20, 0);
+PilotageMoteur<PIN_CODEUR_MOTEUR_B> moteur_B(PIN_VITESSE_MOTEUR_B, PIN_SENS_MOTEUR_B, 5, 20, 0);
 
 // Serveur TCP qui reçoit les trames du PC de pilotage
 WiFiServer server(TCP_PORT);
+
+// Client de pilotage en cours. Il est conservé entre deux itérations de loop() : server.available()
+// ne renvoie un client que s'il a des données en attente, et ne permet pas de voir une déconnexion.
+WiFiClient client_pilotage;
 
 
 // =============================================================================
@@ -123,9 +112,9 @@ WiFiServer server(TCP_PORT);
 
 // --- Consignes ---------------------------------------------------------------
 // Consignes de déplacement reçues du PC (x, y, rotation)
-int16_t consigne_x         = 0.0;
-int16_t consigne_y         = 0.0;
-int16_t consigne_rotation  = 0.0;
+int16_t consigne_x         = 0;
+int16_t consigne_y         = 0;
+int16_t consigne_rotation  = 0;
 
 // Consignes de vitesse calculées pour chaque roue (remplies par calcule_consignes_moteurs())
 float consigne_moteur_droit;
@@ -133,14 +122,8 @@ float consigne_moteur_gauche;
 float consigne_moteur_arriere;
 
 // --- État du programme -------------------------------------------------------
-bool flag     = false;  // Non utilisée
-bool debug    = true;   // Affichage de debug dans loop() (peut ralentir la boucle)
+bool debug    = true;   // Affichage de debug dans loop(), toutes les PERIODE_DEBUG ms
 bool new_data = false;  // Vrai après la réception d'un déplacement valide (remis à faux dans loop())
-
-// --- Variables inutilisées (à supprimer si confirmé) -------------------------
-int  buttonState;
-bool couleur;
-long start_time;
 
 // --- Réception TCP -----------------------------------------------------------
 uint8_t rx[FRAME_SIZE];  // Tampon de réception des octets TCP
@@ -183,15 +166,6 @@ int16_t decode_int16(const uint8_t *buf) {
   return (int16_t)value;
 }
 
-// Conversion int32 vers int16 avec saturation. Non utilisée pour l'instant.
-int16_t to_int16(int32_t value) {
-
-  if (value > 32767) return 32767;
-  if (value < -32768) return -32768;
-
-  return (int16_t)value;
-}
-
 
 // --- Protocole TCP -----------------------------------------------------------
 
@@ -214,13 +188,24 @@ void consume_rx(uint8_t count) {
   rx_len -= count;
 }
 
+// Limitation d'une consigne reçue à [-CONSIGNE_MAX, CONSIGNE_MAX], signalée sur le port série
+int16_t borner_consigne(int16_t consigne) {
+
+  if (consigne >= -CONSIGNE_MAX && consigne <= CONSIGNE_MAX) return consigne;
+
+  Serial.print("[CMD] Consigne hors limites : ");
+  Serial.println(consigne);
+
+  return consigne > 0 ? CONSIGNE_MAX : -CONSIGNE_MAX;
+}
+
 // Application d'une commande reçue : décodage des trois consignes (x, y, rotation) et mise à jour
 // des globales. payload pointe sur la charge utile de la trame (6 octets : x, y, rotation).
 void appliquer_deplacement(const uint8_t *payload) {
 
-  consigne_x        = decode_int16(&payload[0]);
-  consigne_y        = decode_int16(&payload[2]);
-  consigne_rotation = decode_int16(&payload[4]);
+  consigne_x        = borner_consigne(decode_int16(&payload[0]));
+  consigne_y        = borner_consigne(decode_int16(&payload[2]));
+  consigne_rotation = borner_consigne(decode_int16(&payload[4]));
 
   new_data = true;
 }
@@ -274,30 +259,70 @@ void process_rx(WiFiClient &client) {
   }
 }
 
-// Réception TCP : recherche d'un client, lecture des octets disponibles, puis traitement des trames
-void recevoir_tcp() {
+// Arrêt immédiat des 3 moteurs (sécurité en cas de perte de connexion)
+void arreter_moteurs() {
+
+  consigne_x        = 0;
+  consigne_y        = 0;
+  consigne_rotation = 0;
+
+  reguler_moteurs();
+}
+
+// Fermeture de la connexion en cours : moteurs arrêtés et trame incomplète abandonnée
+void fermer_client() {
+
+  arreter_moteurs();
+
+  client_pilotage.stop();
+  rx_len = 0;
+}
+
+// Suivi de la connexion : arrêt des moteurs si le client est parti, puis recherche d'un nouveau client.
+// Un nouveau client remplace l'ancien, ce qui permet au PC de se reconnecter après une coupure.
+void verifier_client() {
+
+  if (client_pilotage && !client_pilotage.connected()) {
+    Serial.println("[TCP] Client deconnecte, arret des moteurs");
+    fermer_client();
+  }
 
   WiFiClient client = server.available();
 
-  if (!client || !client.connected()) return;
+  if (client && client != client_pilotage) {
 
-  Serial.println("[TCP] Client connecte");
+    if (client_pilotage) fermer_client();
 
-  // ATTENTION : rx_len est remis à zéro à chaque itération, ce qui fait perdre une trame
-  // partiellement reçue à l'itération précédente (voir BUGS.md).
-  rx_len = 0;
+    client_pilotage = client;
+    Serial.println("[TCP] Client connecte");
+  }
+}
 
-  // Lecture des octets disponibles (au plus FRAME_SIZE par itération)
-  while (client.available() && rx_len < FRAME_SIZE) {
+// Réception TCP : suivi du client, lecture des octets disponibles, puis traitement des trames
+void recevoir_tcp() {
 
-    int c = client.read();
+  static unsigned long date_verification = 0;
 
-    if (c >= 0) {
-      rx[rx_len++] = (uint8_t)c;
-    }
+  // Sans client, on en cherche un à chaque itération
+  if (!client_pilotage || millis() - date_verification >= PERIODE_VERIF_CONNEXION) {
+    date_verification = millis();
+    verifier_client();
   }
 
-  process_rx(client);
+  if (!client_pilotage) return;
+
+  // Lecture des octets disponibles, à la suite d'une éventuelle trame incomplète déjà dans rx.
+  // Les octets en trop restent dans le client et sont lus à l'itération suivante.
+  while (rx_len < FRAME_SIZE && client_pilotage.available()) {
+
+    int c = client_pilotage.read();
+
+    if (c < 0) break;
+
+    rx[rx_len++] = (uint8_t)c;
+  }
+
+  process_rx(client_pilotage);
 
   // Petite pause pour éviter de monopoliser le processeur
   delay(1);
@@ -362,14 +387,28 @@ void init_wifi() {
   Serial.println("[TCP] En attente du client de pilotage...");
 }
 
-// Maintien de la connexion : reconnexion bloquante si le WiFi a été perdu
+// Maintien de la connexion : arrêt des moteurs puis reconnexion bloquante si le WiFi a été perdu
 void verifier_wifi() {
+
+  static unsigned long date_verification = 0;
+
+  if (millis() - date_verification < PERIODE_VERIF_CONNEXION) return;
+
+  date_verification = millis();
 
   if (WiFi.status() != WL_CONNECTED) {
 
-    Serial.println("[WiFi] Connexion perdue");
+    // Avant tout le reste : la reconnexion bloque la régulation
+    arreter_moteurs();
 
+    Serial.println("[WiFi] Connexion perdue, arret des moteurs");
+
+    fermer_client();
     connecter_wifi();
+
+    // Le serveur reste à l'écoute pendant la coupure : on ne le démarre que s'il ne l'est pas déjà.
+    // Ne pas faire end() puis begin() à chaque fois : le module WiFi refuse begin() après 4 appels.
+    if (!server) server.begin();
 
     Serial.println("[WiFi] Reconnecte !");
   }
@@ -434,16 +473,10 @@ void calcule_consignes_moteurs(
 // Affichage debug des consignes par roue et du nombre total d'impulsions codeur
 void afficher_debug() {
 
-  // Version compacte désactivée :
-  //Serial.print("consignes : ");
-  //Serial.print(consigne_moteur_droit);  Serial.print(" ");
-  //Serial.print(consigne_moteur_gauche); Serial.print(" ");
-  //Serial.print(consigne_moteur_arriere); Serial.println(" ");
-
   Serial.print(" consigne_moteur_droit :"); Serial.print(consigne_moteur_droit);
   Serial.print(" consigne_moteur_gauche :"); Serial.print(consigne_moteur_gauche);
-  Serial.print(" consigne_moteur_arriere :"); Serial.println(consigne_moteur_arriere);
-  Serial.print(" compte :"); Serial.print(compte);  // Nombre total d'impulsions codeur (défini dans PilotageMoteur.h)
+  Serial.print(" consigne_moteur_arriere :"); Serial.print(consigne_moteur_arriere);
+  Serial.print(" compte :"); Serial.println(compte);  // Nombre total d'impulsions codeur (défini dans PilotageMoteur.h)
 }
 
 // Régulation : consignes (x, y, rotation) -> vitesses par roue -> consignes PID -> commande des moteurs
@@ -456,16 +489,19 @@ void reguler_moteurs() {
 
   moteur_A.set_ConsigneVitesse(consigne_moteur_droit);
   moteur_C.set_ConsigneVitesse(consigne_moteur_gauche);
-  moteur_D.set_ConsigneVitesse(consigne_moteur_arriere);
+  moteur_B.set_ConsigneVitesse(consigne_moteur_arriere);
 
-  if (debug) {
+  static unsigned long date_debug = 0;
+
+  if (debug && millis() - date_debug >= PERIODE_DEBUG) {
+    date_debug = millis();
     afficher_debug();
   }
 
   // Exécution de la régulation PID et envoi de la commande aux moteurs
   moteur_A.execute();
   moteur_C.execute();
-  moteur_D.execute();
+  moteur_B.execute();
 }
 
 // Traitement éventuel des nouvelles données (espace réservé, rien à faire pour l'instant)
@@ -487,22 +523,20 @@ void traiter_nouvelles_donnees() {
 // Configuration des broches et mise à l'arrêt des moteurs
 void configurer_broches() {
 
-  pinMode(PIN_CLE,                    INPUT_PULLUP);
-  pinMode(PIN_COULEUR,                INPUT_PULLUP);
   pinMode(PIN_CODEUR_MOTEUR_A,        INPUT_PULLUP);  // INPUT_PULLUP ??? (à vérifier)
   pinMode(PIN_VITESSE_MOTEUR_A,       OUTPUT);
   pinMode(PIN_SENS_MOTEUR_A,          OUTPUT);
   pinMode(PIN_CODEUR_MOTEUR_C,        INPUT_PULLUP);
   pinMode(PIN_VITESSE_MOTEUR_C,       OUTPUT);
   pinMode(PIN_SENS_MOTEUR_C,          OUTPUT);
-  pinMode(PIN_CODEUR_MOTEUR_D,        INPUT_PULLUP);
-  pinMode(PIN_VITESSE_MOTEUR_D,       OUTPUT);
-  pinMode(PIN_SENS_MOTEUR_D,          OUTPUT);
+  pinMode(PIN_CODEUR_MOTEUR_B,        INPUT_PULLUP);
+  pinMode(PIN_VITESSE_MOTEUR_B,       OUTPUT);
+  pinMode(PIN_SENS_MOTEUR_B,          OUTPUT);
 
   // Moteurs à l'arrêt au démarrage
   analogWrite(PIN_VITESSE_MOTEUR_A, 0);
   analogWrite(PIN_VITESSE_MOTEUR_C, 0);
-  analogWrite(PIN_VITESSE_MOTEUR_D, 0);
+  analogWrite(PIN_VITESSE_MOTEUR_B, 0);
 }
 
 // Régulation : interruptions des codeurs (APRES configurer_broches()) et sens de rotation
@@ -510,7 +544,7 @@ void init_moteurs() {
 
   moteur_A.begin();
   moteur_C.begin();
-  moteur_D.begin();
+  moteur_B.begin();
 
   // Debug moteur désactivé
   moteur_A.set_DebugMode(false);
@@ -519,8 +553,8 @@ void init_moteurs() {
   moteur_C.set_DebugMode(false);
   moteur_C.set_InverseSensMoteur(true);  // Sens inversé pour le moteur C
 
-  moteur_D.set_DebugMode(false);
-  moteur_D.set_InverseSensMoteur(true);  // Sens inversé pour le moteur D
+  moteur_B.set_DebugMode(false);
+  moteur_B.set_InverseSensMoteur(true);  // Sens inversé pour le moteur B
 }
 
 // Initialisation : port série, broches, WiFi, interruptions des codeurs et sens des moteurs
